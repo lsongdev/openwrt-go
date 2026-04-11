@@ -14,15 +14,22 @@ type NetworkService struct {
 
 // NetworkInterface represents a network interface
 type NetworkInterface struct {
-	Interface string   `json:"interface"`
-	Device    string   `json:"device"`
-	Proto     string   `json:"proto"`
-	IPAddr    string   `json:"ipaddr"`
-	Netmask   string   `json:"netmask"`
-	Gateway   string   `json:"gateway"`
-	DNS       []string `json:"dns"`
-	Up        bool     `json:"up"`
-	Auto      bool     `json:"auto"`
+	Interface   string   `json:"interface"`
+	Device      string   `json:"device"`
+	L3Device    string   `json:"l3_device"`
+	Proto       string   `json:"proto"`
+	IPAddr      string   `json:"ipaddr"`
+	Netmask     string   `json:"netmask"`
+	IP6Addr     string   `json:"ip6addr"`
+	Gateway     string   `json:"gateway"`
+	Gateway6    string   `json:"gateway6"`
+	DNS         []string `json:"dns"`
+	Up          bool     `json:"up"`
+	Auto        bool     `json:"auto"`
+	Available   bool     `json:"available"`
+	Uptime      int      `json:"uptime"`
+	Metric      int      `json:"metric"`
+	PTPAddress  string   `json:"ptp_address"` // Point-to-point address for PPPoE
 }
 
 // WifiConfig represents WiFi configuration
@@ -42,6 +49,8 @@ type DHCPLease struct {
 	MACAddress string `json:"mac_address"`
 	Hostname   string `json:"hostname"`
 	Expires    int    `json:"expires"`
+	IPv6       bool   `json:"ipv6"`
+	DUID       string `json:"duid,omitempty"`
 }
 
 // NewNetworkService creates a new network service
@@ -70,19 +79,17 @@ func (ns *NetworkService) ListInterfaces(ctx context.Context) ([]NetworkInterfac
 		}
 
 		iface := NetworkInterface{}
-		// Parse interface name - try multiple possible locations
+		// Parse interface name
 		if name, ok := ifaceMap["interface"].(string); ok {
 			iface.Interface = name
-		} else if ifc, ok := ifaceMap["interface"].(map[string]interface{}); ok {
-			// Sometimes interface name is nested
-			if name, ok := ifc["name"].(string); ok {
-				iface.Interface = name
-			}
 		}
-		if device, ok := ifaceMap["l3_device"].(string); ok {
+		
+		// Parse device and l3_device
+		if device, ok := ifaceMap["device"].(string); ok {
 			iface.Device = device
-		} else if device, ok := ifaceMap["device"].(string); ok {
-			iface.Device = device
+		}
+		if l3dev, ok := ifaceMap["l3_device"].(string); ok {
+			iface.L3Device = l3dev
 		}
 		if proto, ok := ifaceMap["proto"].(string); ok {
 			iface.Proto = proto
@@ -93,9 +100,17 @@ func (ns *NetworkService) ListInterfaces(ctx context.Context) ([]NetworkInterfac
 		if auto, ok := ifaceMap["autostart"].(bool); ok {
 			iface.Auto = auto
 		}
+		if avail, ok := ifaceMap["available"].(bool); ok {
+			iface.Available = avail
+		}
+		if uptime, ok := ifaceMap["uptime"].(float64); ok {
+			iface.Uptime = int(uptime)
+		}
+		if metric, ok := ifaceMap["metric"].(float64); ok {
+			iface.Metric = int(metric)
+		}
 
-		// Parse IPv4 address - try multiple possible field names
-		// Try "ipv4-address" first (ubus format)
+		// Parse IPv4 address
 		if ipv4Addr, ok := ifaceMap["ipv4-address"].([]interface{}); ok && len(ipv4Addr) > 0 {
 			if addrMap, ok := ipv4Addr[0].(map[string]interface{}); ok {
 				if addr, ok := addrMap["address"].(string); ok {
@@ -111,26 +126,34 @@ func (ns *NetworkService) ListInterfaces(ctx context.Context) ([]NetworkInterfac
 						(maskIP>>8)&0xFF,
 						maskIP&0xFF)
 				}
-			}
-		} else if ip, ok := ifaceMap["ipaddr"].(string); ok {
-			// Fallback to direct "ipaddr" field
-			iface.IPAddr = ip
-			// Try to get netmask
-			if netmask, ok := ifaceMap["netmask"].(string); ok {
-				iface.Netmask = netmask
+				// Parse PPPoE point-to-point address
+				if ptp, ok := addrMap["ptpaddress"].(string); ok {
+					iface.PTPAddress = ptp
+				}
 			}
 		}
 
-		// Parse route information - try multiple possible structures
-		if route, ok := ifaceMap["route"].([]interface{}); ok && len(route) > 0 {
-			if routeMap, ok := route[0].(map[string]interface{}); ok {
-				if gateway, ok := routeMap["nexthop"].(string); ok {
-					iface.Gateway = gateway
+		// Parse IPv6 address
+		if ipv6Addr, ok := ifaceMap["ipv6-address"].([]interface{}); ok && len(ipv6Addr) > 0 {
+			if addrMap, ok := ipv6Addr[0].(map[string]interface{}); ok {
+				if addr, ok := addrMap["address"].(string); ok {
+					iface.IP6Addr = addr
 				}
 			}
-		} else if gw, ok := ifaceMap["gateway"].(string); ok {
-			// Fallback to direct "gateway" field
-			iface.Gateway = gw
+		}
+
+		// Parse route information - separate IPv4 and IPv6 gateways
+		if route, ok := ifaceMap["route"].([]interface{}); ok && len(route) > 0 {
+			for _, routeData := range route {
+				if routeMap, ok := routeData.(map[string]interface{}); ok {
+					if nexthop, ok := routeMap["nexthop"].(string); ok {
+						// First IPv4 route becomes gateway
+						if iface.Gateway == "" && !strings.Contains(nexthop, ":") {
+							iface.Gateway = nexthop
+						}
+					}
+				}
+			}
 		}
 
 		// Parse DNS servers
@@ -333,23 +356,116 @@ func (ns *NetworkService) SetWifiConfig(ctx context.Context, wifi *WifiConfig) e
 	return nil
 }
 
-// GetDHCPLeases retrieves DHCP lease information by reading /etc/dhcp.leases
+// GetDHCPLeases retrieves DHCP lease information from dnsmasq via ubus
 func (ns *NetworkService) GetDHCPLeases(ctx context.Context) ([]DHCPLease, error) {
-	// Read DHCP leases file via ubus file.exec
-	resultData, err := ns.client.CallUbus(ctx, "file", "read", map[string]interface{}{
-		"path": "/etc/dhcp.leases",
+	// Method 1: Try luci-rpc getDHCPLeases (used by LuCI web interface)
+	resultData, err := ns.client.CallUbus(ctx, "luci-rpc", "getDHCPLeases", map[string]interface{}{}, nil)
+	if err == nil {
+		var leases []DHCPLease
+
+		// Parse IPv4 leases - key is "dhcp_leases" not "result"
+		if ipv4Leases, ok := resultData["dhcp_leases"].([]interface{}); ok {
+			for _, leaseData := range ipv4Leases {
+				leaseMap, ok := leaseData.(map[string]interface{})
+				if !ok {
+					continue
+				}
+
+				lease := DHCPLease{IPv6: false}
+				if ip, ok := leaseMap["ipaddr"].(string); ok {
+					lease.IPAddress = ip
+				}
+				if mac, ok := leaseMap["macaddr"].(string); ok {
+					lease.MACAddress = mac
+				}
+				if hostname, ok := leaseMap["hostname"].(string); ok {
+					lease.Hostname = hostname
+				}
+				if expires, ok := leaseMap["expires"].(float64); ok {
+					lease.Expires = int(expires)
+				}
+
+				leases = append(leases, lease)
+			}
+		}
+
+		// Parse IPv6 leases if present - key is "dhcp6_leases"
+		if ipv6Leases, ok := resultData["dhcp6_leases"].([]interface{}); ok {
+			for _, leaseData := range ipv6Leases {
+				leaseMap, ok := leaseData.(map[string]interface{})
+				if !ok {
+					continue
+				}
+
+				lease := DHCPLease{IPv6: true}
+				if ip6, ok := leaseMap["ip6addr"].(string); ok {
+					lease.IPAddress = ip6
+				} else if ip6s, ok := leaseMap["ip6addrs"].([]interface{}); ok && len(ip6s) > 0 {
+					if ip6, ok := ip6s[0].(string); ok {
+						lease.IPAddress = ip6
+					}
+				}
+				if mac, ok := leaseMap["macaddr"].(string); ok {
+					lease.MACAddress = mac
+				}
+				if hostname, ok := leaseMap["hostname"].(string); ok {
+					lease.Hostname = hostname
+				}
+				if duid, ok := leaseMap["duid"].(string); ok {
+					lease.DUID = duid
+				}
+				if expires, ok := leaseMap["expires"].(float64); ok {
+					lease.Expires = int(expires)
+				}
+
+				leases = append(leases, lease)
+			}
+		}
+
+		return leases, nil
+	}
+
+	// Method 2: Try reading /tmp/dhcp.leases via file.exec (dnsmasq default location)
+	resultData, err = ns.client.CallUbus(ctx, "file", "exec", map[string]interface{}{
+		"command": "/bin/cat",
+		"params":  []string{"/tmp/dhcp.leases"},
 	}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get DHCP leases: %w", err)
+	if err == nil {
+		stdout, ok := resultData["stdout"].(string)
+		if ok && stdout != "" {
+			return ns.parseDHCPLeaseFile(stdout)
+		}
 	}
 
-	content, ok := resultData["data"].(string)
-	if !ok {
-		return nil, nil
+	// Method 3: Try alternate path /etc/dhcp.leases
+	resultData, err = ns.client.CallUbus(ctx, "file", "exec", map[string]interface{}{
+		"command": "/bin/cat",
+		"params":  []string{"/etc/dhcp.leases"},
+	}, nil)
+	if err == nil {
+		stdout, ok := resultData["stdout"].(string)
+		if ok && stdout != "" {
+			return ns.parseDHCPLeaseFile(stdout)
+		}
 	}
 
-	// Parse /etc/dhcp.leases format:
-	// timestamp MAC address IP address hostname client_id
+	// Method 4: Try odhcpd ubus method if available
+	resultData, err = ns.client.CallUbus(ctx, "dhcp", "ipv4leases", map[string]interface{}{}, nil)
+	if err == nil {
+		return ns.parseOdhcpdLeases(resultData, false), nil
+	}
+
+	// Method 5: Try odhcpd IPv6 leases
+	resultData, err = ns.client.CallUbus(ctx, "dhcp", "ipv6leases", map[string]interface{}{}, nil)
+	if err == nil {
+		return ns.parseOdhcpdLeases(resultData, true), nil
+	}
+
+	return nil, fmt.Errorf("failed to get DHCP leases: all methods unavailable")
+}
+
+// parseDHCPLeaseFile parses the standard dnsmasq lease file format
+func (ns *NetworkService) parseDHCPLeaseFile(content string) ([]DHCPLease, error) {
 	var leases []DHCPLease
 	lines := strings.Split(content, "\n")
 	for _, line := range lines {
@@ -374,6 +490,48 @@ func (ns *NetworkService) GetDHCPLeases(ctx context.Context) ([]DHCPLease, error
 	}
 
 	return leases, nil
+}
+
+// parseOdhcpdLeases parses odhcpd ubus response format
+func (ns *NetworkService) parseOdhcpdLeases(resultData map[string]interface{}, isIPv6 bool) []DHCPLease {
+	var leases []DHCPLease
+
+	// odhcpd returns leases under different keys depending on the version
+	for _, value := range resultData {
+		if leaseArray, ok := value.([]interface{}); ok {
+			for _, leaseData := range leaseArray {
+				leaseMap, ok := leaseData.(map[string]interface{})
+				if !ok {
+					continue
+				}
+
+				lease := DHCPLease{IPv6: isIPv6}
+				if ip, ok := leaseMap["ipaddr"].(string); ok {
+					lease.IPAddress = ip
+				} else if ip, ok := leaseMap["ip"].(string); ok {
+					lease.IPAddress = ip
+				}
+				if mac, ok := leaseMap["macaddr"].(string); ok {
+					lease.MACAddress = mac
+				} else if mac, ok := leaseMap["mac"].(string); ok {
+					lease.MACAddress = mac
+				}
+				if hostname, ok := leaseMap["hostname"].(string); ok {
+					lease.Hostname = hostname
+				}
+				if duid, ok := leaseMap["duid"].(string); ok {
+					lease.DUID = duid
+				}
+				if expires, ok := leaseMap["expires"].(float64); ok {
+					lease.Expires = int(expires)
+				}
+
+				leases = append(leases, lease)
+			}
+		}
+	}
+
+	return leases
 }
 
 // RestartNetwork restarts the entire network service using ubus

@@ -103,11 +103,13 @@ func (c *Client) GetSystemInfo(ctx context.Context) (*SystemInfo, error) {
 	}
 
 	// Parse load average
+	// Note: system.info returns load * 65536, need to divide
 	if load, ok := resultData["load"].([]interface{}); ok {
 		info.LoadAvg = make([]int, len(load))
 		for i, v := range load {
 			if f, ok := v.(float64); ok {
-				info.LoadAvg[i] = int(f)
+				// Divide by 65536 to get actual load average
+				info.LoadAvg[i] = int(f / 65536.0)
 			}
 		}
 	}
@@ -351,33 +353,124 @@ func (c *Client) CommitUCI(ctx context.Context, config string) error {
 
 // ServiceInfo represents a service status
 type ServiceInfo struct {
-	Name    string `json:"name"`
-	Running bool   `json:"running"`
-	Enabled bool   `json:"enabled"`
+	Name        string            `json:"name"`
+	Running     bool              `json:"running"`
+	Enabled     bool              `json:"enabled"`
+	Instances   map[string]ServiceInstance `json:"instances,omitempty"`
+	Triggers    []interface{}     `json:"triggers,omitempty"`
+}
+
+// ServiceInstance represents a running service instance
+type ServiceInstance struct {
+	Running bool    `json:"running"`
+	PID     int     `json:"pid"`
+	Command string  `json:"command"`
+	Arguments []string `json:"arguments,omitempty"`
+	Terminal bool   `json:"terminal"`
+	Exited  bool    `json:"exited"`
 }
 
 // ListServices lists all services and their status
 func (c *Client) ListServices(ctx context.Context) ([]ServiceInfo, error) {
-	resultData, err := c.CallUbus(ctx, "rc", "list", map[string]interface{}{}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list services: %w", err)
+	// Method 1: Try service.list (procd ubus method - standard method)
+	resultData, err := c.CallUbus(ctx, "service", "list", map[string]interface{}{}, nil)
+	if err == nil {
+		var services []ServiceInfo
+
+		for name, svcData := range resultData {
+			svc := ServiceInfo{
+				Name: name,
+			}
+
+			if svcMap, ok := svcData.(map[string]interface{}); ok {
+				// Check instances - procd format
+				if instancesRaw, exists := svcMap["instances"]; exists {
+					switch instances := instancesRaw.(type) {
+					case map[string]interface{}:
+						svc.Instances = make(map[string]ServiceInstance)
+						for instID, instData := range instances {
+							if instMap, ok := instData.(map[string]interface{}); ok {
+								inst := ServiceInstance{}
+								if running, ok := instMap["running"].(bool); ok {
+									inst.Running = running
+									if running {
+										svc.Running = true
+									}
+								}
+								if pid, ok := instMap["pid"].(float64); ok {
+									inst.PID = int(pid)
+								}
+								if cmd, ok := instMap["command"].(string); ok {
+									inst.Command = cmd
+								}
+								if args, ok := instMap["arguments"].([]interface{}); ok {
+									for _, arg := range args {
+										if argStr, ok := arg.(string); ok {
+											inst.Arguments = append(inst.Arguments, argStr)
+										}
+									}
+								}
+								svc.Instances[instID] = inst
+							}
+						}
+					}
+				}
+
+				// Check triggers (indicates if service is enabled)
+				if triggersRaw, exists := svcMap["triggers"]; exists {
+					switch triggers := triggersRaw.(type) {
+					case []interface{}:
+						svc.Triggers = triggers
+						svc.Enabled = len(triggers) > 0
+					}
+				}
+				
+				// Also check for 'autostart' field
+				if autostart, ok := svcMap["autostart"].(bool); ok {
+					svc.Enabled = autostart
+				}
+			}
+
+			services = append(services, svc)
+		}
+
+		return services, nil
 	}
 
-	// Parse rc list response - returns map of service name to {instances, triggers}
+	// Method 2: Fallback to rc.list (older/simpler format)
+	// rc.list returns: {"service_name": {"enabled": true, "running": true, "start": 12, "stop": 89}}
+	resultData, err = c.CallUbus(ctx, "rc", "list", map[string]interface{}{}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list services: all methods unavailable")
+	}
+
 	var services []ServiceInfo
-	for name := range resultData {
+	for name, svcData := range resultData {
 		svc := ServiceInfo{
 			Name: name,
 		}
 
-		// Check if service has running instances
-		if svcData, ok := resultData[name].(map[string]interface{}); ok {
-			if instances, ok := svcData["instances"].(map[string]interface{}); ok {
-				svc.Running = len(instances) > 0
+		if svcMap, ok := svcData.(map[string]interface{}); ok {
+			// rc.list format: direct boolean fields
+			if running, ok := svcMap["running"].(bool); ok {
+				svc.Running = running
 			}
-			// For enabled status, check if triggers exist
-			if _, ok := svcData["triggers"]; ok {
-				svc.Enabled = true
+			if enabled, ok := svcMap["enabled"].(bool); ok {
+				svc.Enabled = enabled
+			}
+			
+			// Store start/stop priorities if present
+			if start, ok := svcMap["start"].(float64); ok {
+				if svc.Instances == nil {
+					svc.Instances = make(map[string]ServiceInstance)
+				}
+				svc.Instances["start_priority"] = ServiceInstance{PID: int(start)}
+			}
+			if stop, ok := svcMap["stop"].(float64); ok {
+				if svc.Instances == nil {
+					svc.Instances = make(map[string]ServiceInstance)
+				}
+				svc.Instances["stop_priority"] = ServiceInstance{PID: int(stop)}
 			}
 		}
 
@@ -388,23 +481,79 @@ func (c *Client) ListServices(ctx context.Context) ([]ServiceInfo, error) {
 }
 
 // GetServiceStatus gets the status of a specific service
-// Note: This uses rc.list and parses the result to find the specific service
 func (c *Client) GetServiceStatus(ctx context.Context, name string) (*ServiceInfo, error) {
-	resultData, err := c.CallUbus(ctx, "rc", "list", map[string]interface{}{
+	// Method 1: Try service.list with name parameter (procd ubus method)
+	resultData, err := c.CallUbus(ctx, "service", "list", map[string]interface{}{
 		"name": name,
 	}, nil)
+	if err == nil {
+		if svcData, exists := resultData[name]; exists {
+			svc := ServiceInfo{Name: name}
+			if svcMap, ok := svcData.(map[string]interface{}); ok {
+				// Check instances - procd format
+				if instancesRaw, exists := svcMap["instances"]; exists {
+					if instances, ok := instancesRaw.(map[string]interface{}); ok {
+						svc.Instances = make(map[string]ServiceInstance)
+						for instID, instData := range instances {
+							if instMap, ok := instData.(map[string]interface{}); ok {
+								inst := ServiceInstance{}
+								if running, ok := instMap["running"].(bool); ok {
+									inst.Running = running
+									if running {
+										svc.Running = true
+									}
+								}
+								if pid, ok := instMap["pid"].(float64); ok {
+									inst.PID = int(pid)
+								}
+								if cmd, ok := instMap["command"].(string); ok {
+									inst.Command = cmd
+								}
+								if args, ok := instMap["arguments"].([]interface{}); ok {
+									for _, arg := range args {
+										if argStr, ok := arg.(string); ok {
+											inst.Arguments = append(inst.Arguments, argStr)
+										}
+									}
+								}
+								svc.Instances[instID] = inst
+							}
+						}
+					}
+				}
+
+				// Check triggers
+				if triggersRaw, exists := svcMap["triggers"]; exists {
+					if triggers, ok := triggersRaw.([]interface{}); ok {
+						svc.Triggers = triggers
+						svc.Enabled = len(triggers) > 0
+					}
+				}
+				
+				// Check autostart
+				if autostart, ok := svcMap["autostart"].(bool); ok {
+					svc.Enabled = autostart
+				}
+			}
+			return &svc, nil
+		}
+	}
+
+	// Method 2: Fallback to rc.list
+	resultData, err = c.CallUbus(ctx, "rc", "list", map[string]interface{}{}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get service status: %w", err)
+		return nil, fmt.Errorf("service %s not found", name)
 	}
 
 	if svcData, exists := resultData[name]; exists {
 		svc := ServiceInfo{Name: name}
-		if svcDataMap, ok := svcData.(map[string]interface{}); ok {
-			if instances, ok := svcDataMap["instances"].(map[string]interface{}); ok {
-				svc.Running = len(instances) > 0
+		if svcMap, ok := svcData.(map[string]interface{}); ok {
+			// rc.list format
+			if running, ok := svcMap["running"].(bool); ok {
+				svc.Running = running
 			}
-			if _, ok := svcDataMap["triggers"]; ok {
-				svc.Enabled = true
+			if enabled, ok := svcMap["enabled"].(bool); ok {
+				svc.Enabled = enabled
 			}
 		}
 		return &svc, nil
@@ -451,26 +600,48 @@ func (c *Client) RestartService(ctx context.Context, name string) error {
 
 // EnableService enables a service to start on boot
 func (c *Client) EnableService(ctx context.Context, name string) error {
-	_, err := c.CallUbus(ctx, "service", "set", map[string]interface{}{
+	// Method 1: Try file.exec with /etc/init.d enable
+	_, err := c.CallUbus(ctx, "file", "exec", map[string]interface{}{
+		"command": "/etc/init.d/" + name,
+		"params":  []string{"enable"},
+	}, nil)
+	if err == nil {
+		return nil
+	}
+
+	// Method 2: Try service.set (procd method)
+	_, err = c.CallUbus(ctx, "service", "set", map[string]interface{}{
 		"name":    name,
 		"enabled": true,
 	}, nil)
-	if err != nil {
-		return fmt.Errorf("failed to enable service %s: %w", name, err)
+	if err == nil {
+		return nil
 	}
-	return nil
+
+	return fmt.Errorf("failed to enable service %s: all methods unavailable", name)
 }
 
 // DisableService disables a service from starting on boot
 func (c *Client) DisableService(ctx context.Context, name string) error {
-	_, err := c.CallUbus(ctx, "service", "set", map[string]interface{}{
+	// Method 1: Try file.exec with /etc/init.d disable
+	_, err := c.CallUbus(ctx, "file", "exec", map[string]interface{}{
+		"command": "/etc/init.d/" + name,
+		"params":  []string{"disable"},
+	}, nil)
+	if err == nil {
+		return nil
+	}
+
+	// Method 2: Try service.set (procd method)
+	_, err = c.CallUbus(ctx, "service", "set", map[string]interface{}{
 		"name":    name,
 		"enabled": false,
 	}, nil)
-	if err != nil {
-		return fmt.Errorf("failed to disable service %s: %w", name, err)
+	if err == nil {
+		return nil
 	}
-	return nil
+
+	return fmt.Errorf("failed to disable service %s: all methods unavailable", name)
 }
 
 // Login authenticates with OpenWrt using ubus RPC API

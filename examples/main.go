@@ -4,16 +4,31 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/lsongdev/openwrt-go/openwrt"
 )
 
 func main() {
+	// Configure from environment variables or use defaults
+	baseURL := os.Getenv("OPENWRT_URL")
+	if baseURL == "" {
+		baseURL = "http://192.168.1.1"
+	}
+	username := os.Getenv("OPENWRT_USERNAME")
+	if username == "" {
+		username = "root"
+	}
+	password := os.Getenv("OPENWRT_PASSWORD")
+	if password == "" {
+		log.Fatal("OPENWRT_PASSWORD environment variable is required")
+	}
+
 	// Create OpenWrt client
 	client := openwrt.NewClient(
-		"http://192.168.1.1",
-		openwrt.WithCredentials("root", "password"),
+		baseURL,
+		openwrt.WithCredentials(username, password),
 		openwrt.WithTimeout(30*time.Second),
 	)
 
@@ -88,11 +103,37 @@ func main() {
 		log.Printf("Warning: Failed to list interfaces: %v (ACL may need to be configured)", err)
 	} else {
 		for _, iface := range interfaces {
-			fmt.Printf("Interface: %s\n", iface.Interface)
-			fmt.Printf("  Protocol: %s\n", iface.Proto)
-			fmt.Printf("  IP: %s\n", iface.IPAddr)
-			fmt.Printf("  Netmask: %s\n", iface.Netmask)
-			fmt.Printf("  Gateway: %s\n", iface.Gateway)
+			fmt.Printf("\nInterface: %s (%s)\n", iface.Interface, iface.Proto)
+			fmt.Printf("  Device: %s (L3: %s)\n", iface.Device, iface.L3Device)
+			fmt.Printf("  Status: ")
+			if iface.Up {
+				fmt.Printf("UP")
+			} else {
+				fmt.Printf("DOWN")
+			}
+			if iface.Available {
+				fmt.Printf(", Available")
+			}
+			if iface.Uptime > 0 {
+				fmt.Printf(", Uptime: %ds", iface.Uptime)
+			}
+			fmt.Println()
+			
+			if iface.IPAddr != "" {
+				fmt.Printf("  IPv4: %s/%s\n", iface.IPAddr, iface.Netmask)
+			}
+			if iface.IP6Addr != "" {
+				fmt.Printf("  IPv6: %s\n", iface.IP6Addr)
+			}
+			if iface.Gateway != "" {
+				fmt.Printf("  Gateway: %s\n", iface.Gateway)
+			}
+			if iface.PTPAddress != "" {
+				fmt.Printf("  PPPoE Peer: %s\n", iface.PTPAddress)
+			}
+			if len(iface.DNS) > 0 {
+				fmt.Printf("  DNS: %v\n", iface.DNS)
+			}
 		}
 	}
 
@@ -103,23 +144,17 @@ func main() {
 		log.Printf("Warning: Failed to list services: %v", err)
 	} else {
 		fmt.Printf("Total services: %d\n", len(services))
-		// Show some key services
-		serviceNames := []string{"network", "firewall", "dnsmasq", "dropbear", "uhttpd"}
-		for _, svcName := range serviceNames {
-			svc, err := client.GetServiceStatus(ctx, svcName)
-			if err != nil {
-				fmt.Printf("  %s: error getting status\n", svcName)
-			} else {
-				status := "stopped"
-				if svc.Running {
-					status = "running"
-				}
-				enabled := "disabled"
-				if svc.Enabled {
-					enabled = "enabled"
-				}
-				fmt.Printf("  %s: %s (%s)\n", svcName, status, enabled)
+		// Show all services
+		for _, svc := range services {
+			status := "stopped"
+			if svc.Running {
+				status = "running"
 			}
+			enabled := "disabled"
+			if svc.Enabled {
+				enabled = "enabled"
+			}
+			fmt.Printf("  %-20s %s (%s)\n", svc.Name, status, enabled)
 		}
 	}
 
@@ -145,9 +180,21 @@ func main() {
 	if err != nil {
 		log.Printf("Warning: Failed to get DHCP leases: %v", err)
 	} else if len(leases) > 0 {
-		for _, lease := range leases {
-			fmt.Printf("IP: %s, MAC: %s, Hostname: %s\n",
-				lease.IPAddress, lease.MACAddress, lease.Hostname)
+		fmt.Printf("Found %d DHCP lease(s):\n", len(leases))
+		for i, lease := range leases {
+			ipType := "IPv4"
+			if lease.IPv6 {
+				ipType = "IPv6"
+			}
+			fmt.Printf("%d. [%s] IP: %s, MAC: %s, Hostname: %s", 
+				i+1, ipType, lease.IPAddress, lease.MACAddress, lease.Hostname)
+			if lease.Expires > 0 {
+				fmt.Printf(", Expires in: %ds", lease.Expires)
+			}
+			if lease.DUID != "" {
+				fmt.Printf(", DUID: %s", lease.DUID)
+			}
+			fmt.Println()
 		}
 	} else {
 		fmt.Println("No DHCP leases found")
